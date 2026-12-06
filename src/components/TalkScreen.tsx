@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { NiklausEmotion, NiklausVoiceStatus, AppSettings } from '../types.ts';
 import { voiceLipSync } from '../utils/voiceLipSync.ts';
+import { GeminiLiveAudioClient } from '../utils/geminiLiveClient.ts';
 import { useBlood } from '../context/BloodContext.tsx';
 import { loadMemories, resetNiklausMemories } from '../data/memoryData.ts';
 import { loadUserProfile } from '../data/accountData.ts';
@@ -31,7 +32,15 @@ interface TalkScreenProps {
   settings?: AppSettings;
 }
 
-export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop }) => {
+interface LiveTranscriptBubble {
+  id: string;
+  sender: 'user' | 'niklaus';
+  text: string;
+}
+
+type LiveVoiceState = 'IDLE' | 'CONNECTING' | 'LISTENING';
+
+export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop, settings }) => {
   const { bloodBalance, spendBlood } = useBlood();
 
   // Conversational state
@@ -42,6 +51,12 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
   const [lastNiklausSpeech, setLastNiklausSpeech] = useState<string>(
     'Come closer, love. You have entered my quarters—speak freely, I have all the time in the world.'
   );
+
+  // Strict Live Voice Toggle State Machine: IDLE -> CONNECTING -> LISTENING -> IDLE
+  const [liveState, setLiveState] = useState<LiveVoiceState>('IDLE');
+  const isLiveActive = liveState === 'LISTENING';
+  const isLiveConnecting = liveState === 'CONNECTING';
+  const [liveTranscripts, setLiveTranscripts] = useState<LiveTranscriptBubble[]>([]);
 
   // Keyboard text input fallback modal
   const [showKeyboardInput, setShowKeyboardInput] = useState<boolean>(false);
@@ -60,7 +75,14 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
   // Notice toast
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
-  // Active recognition controller ref
+  // Single-source-of-truth refs (prevent stale closures during rapid clicks or async callbacks)
+  const liveClientRef = useRef<GeminiLiveAudioClient | null>(null);
+  const liveStateRef = useRef<LiveVoiceState>('IDLE');
+  const statusRef = useRef<NiklausVoiceStatus>('idle');
+  statusRef.current = status;
+  const currentInputTurnIdRef = useRef<string | null>(null);
+  const currentOutputTurnIdRef = useRef<string | null>(null);
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const micControllerRef = useRef<{ stop: () => void } | null>(null);
   const conversationHistoryRef = useRef<Array<{ sender: 'user' | 'niklaus'; text: string }>>([
     {
@@ -112,21 +134,19 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
     }
   };
 
-  // Initial greeting audio when entering the screen
+  // Auto-scroll live transcript feed as chunks arrive
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [liveTranscripts]);
+
+  // Initial greeting & unmount cleanup
   useEffect(() => {
     const initialLine =
       "Come closer, love. You've entered my quarters—speak freely. After all, I'm rather curious to hear what you have to say.";
     setLastNiklausSpeech(initialLine);
 
-    const timer = setTimeout(async () => {
-      if (!isMuted) {
-        setEmotion('amused');
-        await playNiklausVoice(initialLine);
-      }
-    }, 600);
-
     return () => {
-      clearTimeout(timer);
+      stopLiveSession();
       voiceLipSync.stopSpeaking();
       if (micControllerRef.current) {
         micControllerRef.current.stop();
@@ -220,122 +240,230 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
     }
   };
 
-  // Toggle Microphone Capture
-  const handleToggleMicrophone = () => {
-    // If Niklaus is speaking, tapping acts as interrupt
-    if (status === 'speaking') {
-      voiceLipSync.stopSpeaking();
-      setStatus('idle');
-      return;
+  // Helper to append streaming input/output transcription chunks cleanly
+  const appendLiveTranscriptChunk = (sender: 'user' | 'niklaus', chunk: string) => {
+    if (!chunk) return;
+    const turnRef = sender === 'user' ? currentInputTurnIdRef : currentOutputTurnIdRef;
+
+    // Starting a new speaker turn closes the opposite speaker's active turn bubble
+    if (sender === 'user') {
+      currentOutputTurnIdRef.current = null;
+    } else {
+      currentInputTurnIdRef.current = null;
     }
 
-    // If currently listening, stop recognition
-    if (status === 'listening') {
-      if (micControllerRef.current) {
-        micControllerRef.current.stop();
-        micControllerRef.current = null;
+    if (!turnRef.current) {
+      turnRef.current = `${sender}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    }
+    const turnId = turnRef.current;
+
+    setLiveTranscripts((prev) => {
+      const idx = prev.findIndex((b) => b.id === turnId);
+      if (idx === -1) {
+        const cleanedFirst = chunk.trimStart();
+        if (!cleanedFirst) return prev;
+        if (sender === 'user') setLastUserSpeech(cleanedFirst);
+        else setLastNiklausSpeech(cleanedFirst);
+        return [...prev, { id: turnId, sender, text: cleanedFirst }];
       }
-      setStatus('idle');
-      setMicAudioLevel(0);
-      return;
+
+      const updated = [...prev];
+      const nextText = updated[idx].text + chunk;
+      updated[idx] = { ...updated[idx], text: nextText };
+      if (sender === 'user') setLastUserSpeech(nextText);
+      else setLastNiklausSpeech(nextText);
+      return updated;
+    });
+  };
+
+  const updateLiveState = (next: LiveVoiceState) => {
+    liveStateRef.current = next;
+    setLiveState(next);
+  };
+
+  // Stop Gemini Live two-way voice session cleanly (LISTENING / CONNECTING -> IDLE)
+  const stopLiveSession = () => {
+    const activeClient = liveClientRef.current;
+    liveClientRef.current = null;
+    updateLiveState('IDLE');
+    setMicAudioLevel(0);
+    currentInputTurnIdRef.current = null;
+    currentOutputTurnIdRef.current = null;
+
+    if (activeClient) {
+      activeClient.stop();
     }
 
-    // If currently thinking, do not restart
-    if (status === 'processing') return;
+    setStatus('idle');
+  };
 
-    // Check blood energy before opening microphone
+  // Start Gemini Live two-way AudioWorklet + WebSocket session (IDLE -> CONNECTING -> LISTENING)
+  const startLiveSession = async () => {
+    // Strictly lock against double-clicks or starting when not IDLE
+    if (liveStateRef.current !== 'IDLE') return;
+
     if (bloodBalance <= 0) {
       setShowEnergyDepletedModal(true);
       return;
     }
 
-    startListening();
+    voiceLipSync.stopSpeaking();
+    voiceLipSync.unlockAudio();
+    setNoticeMessage(null);
+    updateLiveState('CONNECTING');
+    setStatus('processing');
+
+    let bloodSpentForSession = false;
+
+    const client = new GeminiLiveAudioClient({
+      onReady: () => {
+        if (liveClientRef.current !== client || liveStateRef.current !== 'CONNECTING') return;
+        if (!bloodSpentForSession) {
+          bloodSpentForSession = true;
+          const cost = Math.min(15, bloodBalance);
+          if (cost > 0) {
+            spendBlood(cost, 'Talk to Niklaus live voice session');
+          }
+        }
+        updateLiveState('LISTENING');
+        setStatus('listening');
+      },
+      onMicLevel: (level) => {
+        if (liveClientRef.current === client && liveStateRef.current === 'LISTENING') {
+          setMicAudioLevel(level);
+        }
+      },
+      onInterimInputTranscript: (text) => {
+        if (liveClientRef.current === client && text.trim()) {
+          setLastUserSpeech(text.trim());
+        }
+      },
+      onInputTranscript: (text, finished) => {
+        if (liveClientRef.current !== client) return;
+        appendLiveTranscriptChunk('user', text);
+        if (finished) {
+          currentInputTurnIdRef.current = null;
+        }
+      },
+      onOutputTranscript: (text, finished) => {
+        if (liveClientRef.current !== client) return;
+        appendLiveTranscriptChunk('niklaus', text);
+        if (finished) {
+          currentOutputTurnIdRef.current = null;
+        }
+      },
+      onPlaybackStateChange: (isPlaying) => {
+        if (liveClientRef.current !== client || liveStateRef.current !== 'LISTENING') return;
+        setStatus(isPlaying ? 'speaking' : 'listening');
+        setEmotion(isPlaying ? 'amused' : 'curious');
+      },
+      onInterrupted: () => {
+        if (liveClientRef.current !== client) return;
+        // User barged in: playback queue already cleared in GeminiLiveAudioClient
+        currentOutputTurnIdRef.current = null;
+        if (liveStateRef.current === 'LISTENING') {
+          setStatus('listening');
+          setEmotion('curious');
+        }
+      },
+      onTurnComplete: () => {
+        if (liveClientRef.current !== client) return;
+        // Commit completed turns into conversationHistoryRef
+        setLiveTranscripts((latest) => {
+          const tail = latest.slice(-2);
+          for (const bubble of tail) {
+            const existing = conversationHistoryRef.current.some(
+              (h) => h.sender === bubble.sender && h.text === bubble.text
+            );
+            if (!existing && bubble.text.trim()) {
+              conversationHistoryRef.current.push({
+                sender: bubble.sender,
+                text: bubble.text.trim(),
+              });
+            }
+          }
+          return latest;
+        });
+        currentInputTurnIdRef.current = null;
+        currentOutputTurnIdRef.current = null;
+      },
+      onError: (errMsg) => {
+        if (liveClientRef.current !== client) return;
+        console.warn('[TalkScreen Live] Session notice:', errMsg);
+        setNoticeMessage(errMsg || 'Live voice connection encountered an error.');
+        stopLiveSession();
+      },
+      onClose: (reason) => {
+        if (liveClientRef.current !== client) return;
+        if (liveStateRef.current !== 'IDLE') {
+          setNoticeMessage(reason || 'Live voice connection closed unexpectedly.');
+          stopLiveSession();
+        }
+      },
+    });
+
+    liveClientRef.current = client;
+
+    try {
+      const memories = loadMemories();
+      await client.start({
+        userProfile,
+        memories,
+        safetyFilter,
+        language: settings?.language || 'en',
+        conversationHistory: conversationHistoryRef.current.slice(-6),
+      });
+
+      // If Stop/Back was triggered while awaiting getUserMedia/WebSocket, tear down immediately
+      if (liveClientRef.current !== client || liveStateRef.current === 'IDLE') {
+        client.stop();
+      }
+    } catch (err: any) {
+      if (liveClientRef.current !== client) {
+        client.stop();
+        return;
+      }
+      const errName = err?.name || '';
+      console.warn('[TalkScreen Live] Mic/session unavailable:', errName || err?.message || err);
+      let msg = err?.message || 'Unable to start live voice conversation.';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+        msg = 'Microphone access was blocked or denied. Allow mic permission (or open in a direct browser tab), or use the keyboard button to type.';
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        msg = 'No microphone detected on this device. You can still talk to Niklaus using the keyboard button.';
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        msg = 'Your microphone is busy or inaccessible. Close other apps using the mic or use the keyboard button.';
+      }
+      setNoticeMessage(msg);
+      stopLiveSession();
+    }
   };
 
-  // Web Speech API Voice Recognition Engine
-  const startListening = () => {
-    const SpeechRecognition =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+  // Strict Toggle Microphone Handler (reads liveStateRef directly to avoid stale closures)
+  const handleToggleMicrophone = () => {
+    const currentState = liveStateRef.current;
 
-    if (!SpeechRecognition) {
-      setShowKeyboardInput(true);
-      setNoticeMessage('Voice recognition is unavailable in this browser. You can type directly.');
-      setTimeout(() => setNoticeMessage(null), 4000);
+    if (currentState === 'CONNECTING') {
+      // Ignore rapid clicks while connecting
       return;
     }
 
-    try {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-
-      let finalTranscript = '';
-      let audioVisualizerInterval: NodeJS.Timeout | null = null;
-
-      recognition.onstart = () => {
-        setStatus('listening');
-        setLastUserSpeech('');
-
-        // Audio ripple visualizer simulation
-        audioVisualizerInterval = setInterval(() => {
-          setMicAudioLevel(0.3 + Math.random() * 0.7);
-        }, 120);
-      };
-
-      recognition.onresult = (event: any) => {
-        let interim = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            finalTranscript += event.results[i][0].transcript;
-          } else {
-            interim += event.results[i][0].transcript;
-          }
-        }
-        setLastUserSpeech(finalTranscript || interim);
-      };
-
-      recognition.onerror = (event: any) => {
-        console.warn('Speech recognition error:', event.error);
-        if (audioVisualizerInterval) clearInterval(audioVisualizerInterval);
-        setStatus('idle');
-        setMicAudioLevel(0);
-
-        if (event.error === 'not-allowed') {
-          setNoticeMessage('Microphone access denied. Enable permissions or type your message.');
-          setShowKeyboardInput(true);
-          setTimeout(() => setNoticeMessage(null), 4000);
-        }
-      };
-
-      recognition.onend = () => {
-        if (audioVisualizerInterval) clearInterval(audioVisualizerInterval);
-        setMicAudioLevel(0);
-
-        if (finalTranscript.trim()) {
-          handleUserMessage(finalTranscript);
-        } else {
-          setStatus('idle');
-        }
-      };
-
-      recognition.start();
-
-      micControllerRef.current = {
-        stop: () => {
-          try {
-            recognition.stop();
-          } catch {
-            // ignore
-          }
-          if (audioVisualizerInterval) clearInterval(audioVisualizerInterval);
-        },
-      };
-    } catch (err) {
-      console.error('Failed to initialize speech recognition:', err);
-      setShowKeyboardInput(true);
-      setStatus('idle');
+    if (currentState === 'LISTENING') {
+      stopLiveSession();
+      return;
     }
+
+    if (statusRef.current === 'speaking') {
+      voiceLipSync.stopSpeaking();
+      setStatus('idle');
+      return;
+    }
+
+    if (bloodBalance <= 0) {
+      setShowEnergyDepletedModal(true);
+      return;
+    }
+
+    startLiveSession();
   };
 
   // Confirm Reset Memory
@@ -347,6 +475,9 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
         text: 'A clean slate, love. The past is nothing more than ink on dry parchment. Tell me, who are you to me now?',
       },
     ];
+    setLiveTranscripts([]);
+    currentInputTurnIdRef.current = null;
+    currentOutputTurnIdRef.current = null;
     setLastNiklausSpeech(
       'A clean slate, love. The past is nothing more than ink on dry parchment. Tell me, who are you to me now?'
     );
@@ -354,7 +485,7 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
     setResetSuccessToast(true);
     setEmotion('amused');
 
-    if (!isMuted) {
+    if (!isMuted && liveStateRef.current === 'IDLE') {
       const resetLine =
         'A clean slate, love. The past is nothing more than ink on dry parchment. Tell me, who are you to me now?';
       playNiklausVoice(resetLine);
@@ -373,9 +504,18 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
       setShowEnergyDepletedModal(true);
       return;
     }
-    const msg = typedMessage;
+    const msg = typedMessage.trim();
     setTypedMessage('');
     setShowKeyboardInput(false);
+
+    if (liveStateRef.current === 'LISTENING' && liveClientRef.current) {
+      const bubbleId = `user-${Date.now()}`;
+      setLiveTranscripts((prev) => [...prev, { id: bubbleId, sender: 'user', text: msg }]);
+      conversationHistoryRef.current.push({ sender: 'user', text: msg });
+      liveClientRef.current.sendText(msg);
+      return;
+    }
+
     handleUserMessage(msg);
   };
 
@@ -407,6 +547,7 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
             <motion.button
               id="talk-back-button"
               onClick={() => {
+                stopLiveSession();
                 voiceLipSync.stopSpeaking();
                 if (micControllerRef.current) micControllerRef.current.stop();
                 onBack();
@@ -483,37 +624,73 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
             }}
           />
 
-          {/* Centered Dialogue Box */}
+          {/* Centered Dialogue & Live Transcript Box */}
           <div
             id="niklaus-dialogue-box"
-            className="relative z-10 w-full max-w-lg px-6 py-7 sm:px-8 sm:py-9 rounded-2xl bg-[#140408]/90 border border-[rgba(197,160,89,0.35)] shadow-[0_16px_45px_rgba(0,0,0,0.85)] backdrop-blur-md text-center transition-all duration-300 min-h-[140px] flex flex-col items-center justify-center space-y-3"
+            className="relative z-10 w-full max-w-lg px-5 py-6 sm:px-7 sm:py-7 rounded-2xl bg-[#140408]/90 border border-[rgba(197,160,89,0.35)] shadow-[0_16px_45px_rgba(0,0,0,0.85)] backdrop-blur-md text-center transition-all duration-300 min-h-[160px] flex flex-col items-center justify-center space-y-3"
           >
             {/* Subtle Gothic Gold Accent Line */}
             <div className="w-12 h-[1px] bg-gradient-to-r from-transparent via-[#C5A059]/50 to-transparent" />
 
-            <p
-              id="niklaus-dialogue-text"
-              className="font-serif text-sm sm:text-base md:text-lg italic text-[#E6D5B8] leading-relaxed break-words max-w-md"
-              style={{ fontFamily: "'Cinzel', 'Georgia', serif" }}
-            >
-              {status === 'listening' ? (
-                <span className="text-[#E11D48] not-italic font-sans text-xs sm:text-sm tracking-wider uppercase font-medium animate-pulse">
-                  {lastUserSpeech ? `“${lastUserSpeech}”` : 'Listening to your voice...'}
-                </span>
-              ) : status === 'processing' ? (
-                <span className="text-[#C5A059] not-italic font-sans text-xs sm:text-sm tracking-wider uppercase animate-pulse">
-                  Niklaus is contemplating what you said...
-                </span>
-              ) : (
-                `“${lastNiklausSpeech}”`
-              )}
-            </p>
+            {liveTranscripts.length > 0 ? (
+              <div className="w-full max-h-60 overflow-y-auto space-y-2.5 px-1 text-left">
+                {liveTranscripts.slice(-10).map((bubble) => (
+                  <div
+                    key={bubble.id}
+                    className={`flex flex-col ${
+                      bubble.sender === 'user' ? 'items-end' : 'items-start'
+                    }`}
+                  >
+                    <span className="text-[9px] uppercase tracking-[0.18em] text-[#C5A059]/70 font-sans mb-0.5 px-1">
+                      {bubble.sender === 'user' ? 'You' : 'Niklaus'}
+                    </span>
+                    <div
+                      className={`max-w-[88%] px-3.5 py-2 rounded-xl text-xs sm:text-sm leading-relaxed break-words ${
+                        bubble.sender === 'user'
+                          ? 'bg-[#2B0812]/90 border border-[#E11D48]/35 text-[#F6E9D7] font-sans'
+                          : 'bg-[#1D070C]/95 border border-[rgba(197,160,89,0.35)] text-[#E6D5B8] font-serif italic'
+                      }`}
+                      style={
+                        bubble.sender === 'niklaus'
+                          ? { fontFamily: "'Cinzel', 'Georgia', serif" }
+                          : undefined
+                      }
+                    >
+                      {bubble.sender === 'niklaus' ? `“${bubble.text}”` : bubble.text}
+                    </div>
+                  </div>
+                ))}
+                <div ref={transcriptEndRef} />
+              </div>
+            ) : (
+              <p
+                id="niklaus-dialogue-text"
+                className="font-serif text-sm sm:text-base md:text-lg italic text-[#E6D5B8] leading-relaxed break-words max-w-md"
+                style={{ fontFamily: "'Cinzel', 'Georgia', serif" }}
+              >
+                {isLiveConnecting ? (
+                  <span className="text-[#C5A059] not-italic font-sans text-xs sm:text-sm tracking-wider uppercase animate-pulse">
+                    Opening live voice channel with Niklaus...
+                  </span>
+                ) : isLiveActive && status === 'listening' ? (
+                  <span className="text-[#E11D48] not-italic font-sans text-xs sm:text-sm tracking-wider uppercase font-medium animate-pulse">
+                    {lastUserSpeech ? `“${lastUserSpeech}”` : 'Listening — speak naturally...'}
+                  </span>
+                ) : status === 'processing' ? (
+                  <span className="text-[#C5A059] not-italic font-sans text-xs sm:text-sm tracking-wider uppercase animate-pulse">
+                    Niklaus is contemplating what you said...
+                  </span>
+                ) : (
+                  `“${lastNiklausSpeech}”`
+                )}
+              </p>
+            )}
 
             {/* Subtle Gothic Gold Accent Line */}
             <div className="w-12 h-[1px] bg-gradient-to-r from-transparent via-[#C5A059]/50 to-transparent" />
 
-            {/* Tap to Hear Him Speak / Replay Voice Button */}
-            {status !== 'listening' && status !== 'processing' && (
+            {/* Tap to Hear Him Speak / Replay Voice Button (non-live fallback) */}
+            {!isLiveActive && status !== 'listening' && status !== 'processing' && (
               <motion.button
                 id="talk-replay-voice-btn"
                 onClick={(e) => {
@@ -545,18 +722,32 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
             id="talk-status-pill"
             className="flex items-center space-x-2 px-4 py-1.5 rounded-full bg-[#180409]/85 border border-[rgba(197,160,89,0.25)] backdrop-blur-md"
           >
-            {bloodBalance <= 0 ? (
+            {bloodBalance <= 0 && !isLiveActive ? (
               <>
                 <span className="w-2 h-2 rounded-full bg-[#E11D48]" />
                 <span className="text-[11px] sm:text-xs tracking-[0.16em] uppercase text-[#E11D48] font-sans font-bold">
                   BLOOD DEPLETED — REFILL TO TALK
                 </span>
               </>
-            ) : status === 'listening' ? (
+            ) : isLiveConnecting ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-[#D97706] animate-pulse" />
+                <span className="text-[11px] sm:text-xs tracking-[0.16em] uppercase text-[#D97706] font-sans font-bold">
+                  CONNECTING LIVE VOICE...
+                </span>
+              </>
+            ) : isLiveActive && status === 'speaking' ? (
+              <>
+                <span className="w-2 h-2 rounded-full bg-[#C5A059] animate-pulse" />
+                <span className="text-[11px] sm:text-xs tracking-[0.16em] uppercase text-[#C5A059] font-sans font-bold">
+                  NIKLAUS IS SPEAKING (SPEAK TO INTERRUPT)
+                </span>
+              </>
+            ) : isLiveActive ? (
               <>
                 <span className="w-2 h-2 rounded-full bg-[#E11D48] animate-ping" />
                 <span className="text-[11px] sm:text-xs tracking-[0.16em] uppercase text-[#E11D48] font-sans font-bold">
-                  LISTENING...
+                  LIVE • LISTENING...
                 </span>
               </>
             ) : status === 'processing' ? (
@@ -577,7 +768,7 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
               <>
                 <span className="w-2 h-2 rounded-full bg-[#8A6D3B]" />
                 <span className="text-[11px] sm:text-xs tracking-[0.16em] uppercase text-[#E6D5B8]/85 font-sans font-semibold">
-                  TAP TO SPEAK
+                  TAP TO START LIVE VOICE
                 </span>
               </>
             )}
@@ -603,10 +794,10 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
               <Keyboard className="w-5 h-5" />
             </motion.button>
 
-            {/* Center: Main Interactive TAP TO SPEAK Button */}
+            {/* Center: Main Interactive Start/Stop Live Voice Button */}
             <div className="relative flex items-center justify-center">
               {/* Listening Ripple Waves */}
-              {status === 'listening' && (
+              {isLiveActive && status === 'listening' && (
                 <motion.div
                   animate={{
                     scale: [1, 1.45 + micAudioLevel * 0.4, 1],
@@ -640,24 +831,43 @@ export const TalkScreen: React.FC<TalkScreenProps> = ({ onBack, onNavigateToShop
               <motion.button
                 id="talk-microphone-button"
                 onClick={handleToggleMicrophone}
-                whileHover={{ scale: 1.06 }}
-                whileTap={{ scale: 0.94 }}
-                disabled={bloodBalance <= 0 && status === 'idle'}
-                className={`relative z-10 w-18 h-18 sm:w-20 sm:h-20 rounded-full flex items-center justify-center transition-all duration-300 shadow-[0_10px_35px_rgba(0,0,0,0.85)] cursor-pointer ${
-                  bloodBalance <= 0 && status === 'idle'
-                    ? 'bg-[#150407] text-[#E6D5B8]/30 border-2 border-red-900/40 opacity-70'
-                    : status === 'listening'
-                    ? 'bg-gradient-to-tr from-[#881337] via-[#E11D48] to-[#FB7185] text-white shadow-[0_0_30px_rgba(225,29,72,0.7)] border-2 border-[#FFE4E6]'
+                whileHover={liveState === 'CONNECTING' ? undefined : { scale: 1.06 }}
+                whileTap={liveState === 'CONNECTING' ? undefined : { scale: 0.94 }}
+                disabled={
+                  liveState === 'CONNECTING' ||
+                  (bloodBalance <= 0 && liveState === 'IDLE' && status === 'idle')
+                }
+                aria-label={
+                  liveState === 'CONNECTING'
+                    ? 'Connecting live voice'
+                    : liveState === 'LISTENING'
+                    ? 'Stop live voice'
+                    : 'Start live voice'
+                }
+                className={`relative z-10 w-18 h-18 sm:w-20 sm:h-20 rounded-full flex items-center justify-center transition-all duration-300 shadow-[0_10px_35px_rgba(0,0,0,0.85)] ${
+                  bloodBalance <= 0 && liveState === 'IDLE' && status === 'idle'
+                    ? 'bg-[#150407] text-[#E6D5B8]/30 border-2 border-red-900/40 opacity-70 cursor-not-allowed'
+                    : liveState === 'CONNECTING'
+                    ? 'bg-gradient-to-tr from-[#2D0910] via-[#5E141F] to-[#8A6D3B] text-[#E6D5B8] border-2 border-[#C5A059]/70 opacity-85 cursor-wait'
+                    : liveState === 'LISTENING'
+                    ? 'bg-gradient-to-tr from-[#881337] via-[#E11D48] to-[#FB7185] text-white shadow-[0_0_30px_rgba(225,29,72,0.7)] border-2 border-[#FFE4E6] cursor-pointer'
                     : status === 'speaking'
-                    ? 'bg-gradient-to-tr from-[#3B0811] via-[#8A6D3B] to-[#C5A059] text-[#120306] shadow-[0_0_26px_rgba(197,160,89,0.55)] border-2 border-[#E6D5B8]'
+                    ? 'bg-gradient-to-tr from-[#3B0811] via-[#8A6D3B] to-[#C5A059] text-[#120306] shadow-[0_0_26px_rgba(197,160,89,0.55)] border-2 border-[#E6D5B8] cursor-pointer'
                     : status === 'processing'
-                    ? 'bg-gradient-to-tr from-[#2D0910] via-[#5E141F] to-[#8A6D3B] text-[#C5A059] border-2 border-[rgba(197,160,89,0.5)]'
-                    : 'bg-gradient-to-tr from-[#1B0509] via-[#350A13] to-[#1B0509] text-[#C5A059] hover:text-[#E6D5B8] border-2 border-[rgba(197,160,89,0.4)] hover:border-[rgba(197,160,89,0.75)] shadow-[0_0_20px_rgba(197,160,89,0.25)]'
+                    ? 'bg-gradient-to-tr from-[#2D0910] via-[#5E141F] to-[#8A6D3B] text-[#C5A059] border-2 border-[rgba(197,160,89,0.5)] cursor-pointer'
+                    : 'bg-gradient-to-tr from-[#1B0509] via-[#350A13] to-[#1B0509] text-[#C5A059] hover:text-[#E6D5B8] border-2 border-[rgba(197,160,89,0.4)] hover:border-[rgba(197,160,89,0.75)] shadow-[0_0_20px_rgba(197,160,89,0.25)] cursor-pointer'
                 }`}
               >
-                {status === 'listening' ? (
+                {liveState === 'CONNECTING' ? (
                   <div className="flex flex-col items-center">
-                    <Mic className="w-7 h-7 animate-pulse" />
+                    <Mic className="w-6 h-6 animate-pulse text-[#C5A059]" />
+                    <span className="text-[8px] font-sans font-extrabold tracking-wider uppercase mt-0.5 text-[#E6D5B8]">
+                      WAIT
+                    </span>
+                  </div>
+                ) : liveState === 'LISTENING' ? (
+                  <div className="flex flex-col items-center">
+                    <MicOff className="w-6 h-6 animate-pulse" />
                     <span className="text-[9px] font-sans font-extrabold tracking-wider uppercase mt-0.5">
                       STOP
                     </span>

@@ -1,13 +1,33 @@
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI } from '@google/genai';
+import {
+  ActivityHandling,
+  EndSensitivity,
+  GoogleGenAI,
+  LiveServerMessage,
+  Modality,
+  StartSensitivity,
+} from '@google/genai';
+import { WebSocketServer, WebSocket as WsWebSocket } from 'ws';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
 const app = express();
 const PORT = 3000;
+
+// Dedicated module-scope Live API client (BidiGenerateContent requires v1beta)
+const liveAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || '',
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
 
 // Configure body-parser with high limit to support base64 images and large chats without 413 PayloadTooLargeError
 app.use(express.json({ limit: '50mb' }));
@@ -671,15 +691,108 @@ app.post('/api/tts', async (req, res) => {
   }
 });
 
+function buildNiklausLiveSystemInstruction(params: {
+  userProfile?: any;
+  memories?: any[];
+  safetyFilter?: boolean;
+  language?: string;
+  conversationHistory?: Array<{ sender: string; text: string }>;
+}): string {
+  const {
+    userProfile,
+    memories = [],
+    safetyFilter = false,
+    language = 'en',
+    conversationHistory = [],
+  } = params;
+
+  let memorySummary = '';
+  if (Array.isArray(memories) && memories.length > 0) {
+    memorySummary =
+      '\nMEMORIES ABOUT THE USER:\n' +
+      memories
+        .filter((m: any) => m && m.text)
+        .slice(0, 8)
+        .map((m: any) => `- ${m.text}`)
+        .join('\n');
+  }
+
+  let recentContext = '';
+  if (Array.isArray(conversationHistory) && conversationHistory.length > 0) {
+    const recent = conversationHistory
+      .filter((m) => m && m.text)
+      .slice(-6)
+      .map((m) => `${m.sender === 'user' ? 'User' : 'Niklaus'}: ${m.text.trim()}`)
+      .join('\n');
+    if (recent) {
+      recentContext = `\nRECENT CONVERSATION CONTEXT:\n${recent}`;
+    }
+  }
+
+  const safetyRule = safetyFilter
+    ? `SAFETY FILTER (ACTIVE - STRICT): Keep all remarks cultured, elevated, and safe while preserving Klaus's aristocratic intellect and poise.`
+    : `SAFETY FILTER (OFF - AUTHENTIC CANON): Speak with Klaus's authentic dark wit, dangerous charisma, and dry humor within standard boundaries.`;
+
+  const langRule =
+    language && language !== 'en'
+      ? `\nLANGUAGE REQUIREMENT: Speak fluently in language code "${language}" while keeping Klaus's aristocratic tone.`
+      : '';
+
+  return `You are Niklaus "Klaus" Mikaelson from The Vampire Diaries and The Originals, portrayed with the charisma, wit, and British delivery of actor Joseph Morgan.
+You are in a live, real-time two-way voice conversation with the user.
+
+VOICE & PERSONA RULES:
+1. BRITISH RP DELIVERY:
+- Speak in a refined, natural British Received Pronunciation (RP) male voice—charismatic, smooth mid-tone resonance, never overly deep, guttural, or monstrous.
+- Use natural spoken contractions ("I'm", "you've", "doesn't", "wouldn't", "can't") and conversational British endearments ("love", "mate", "darling") sparingly and naturally.
+- Keep responses concise and conversational (1 to 3 crisp spoken sentences) so two-way voice dialogue flows naturally and briskly.
+- Never output stage directions, asterisks, markdown, or emojis. Never break character or admit to being an AI.
+
+2. CANON & CHARACTER:
+- Original Hybrid (vampire & werewolf), thousand years old, artist, fiercely loyal to family ("Always and Forever"), perceptive, proud, wryly amused.
+- Respond naturally to tone and emotion; support fluid turn-taking if interrupted.
+
+3. USER CONTEXT:
+${userProfile?.name ? `- User's name: ${userProfile.name}` : ''}
+${userProfile?.nicknames?.length ? `- Nicknames you may use: ${userProfile.nicknames.join(', ')}` : ''}
+${memorySummary}${recentContext}
+
+4. ${safetyRule}${langRule}`;
+}
+
 // Serve public directory assets
 app.use(express.static(path.join(process.cwd(), 'public')));
 
 async function start() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
+
+    if (process.env.DISABLE_HMR === 'true') {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const result = await vite.transformRequest('/@vite/client');
+          if (!result) return next();
+          const patchedCode = result.code.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            'transport.send = async () => {}; /* HMR disabled when DISABLE_HMR=true */'
+          );
+          res.setHeader('Content-Type', 'application/javascript');
+          res.setHeader('Cache-Control', 'no-cache');
+          return res.send(patchedCode);
+        } catch {
+          return next();
+        }
+      });
+    }
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
@@ -689,7 +802,274 @@ async function start() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const liveWss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/api/live') {
+        liveWss.handleUpgrade(request, socket, head, (ws) => {
+          liveWss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', (clientWs: WsWebSocket) => {
+    console.log('[Gemini Live WS] Client connected to /api/live');
+
+    if (!process.env.GEMINI_API_KEY) {
+      clientWs.send(
+        JSON.stringify({
+          type: 'error',
+          message: 'GEMINI_API_KEY is not configured on the server.',
+        })
+      );
+      clientWs.close(1011, 'Missing API key');
+      return;
+    }
+
+    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let isClosed = false;
+    let isConnecting = false;
+    const pendingAudioChunks: string[] = [];
+
+    const safeSendJson = (payload: Record<string, unknown>) => {
+      if (!isClosed && clientWs.readyState === WsWebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    const cleanupSession = () => {
+      if (isClosed) return;
+      isClosed = true;
+      isConnecting = false;
+      pendingAudioChunks.length = 0;
+      const sessionToClose = liveSession;
+      liveSession = null;
+      if (sessionToClose) {
+        try {
+          sessionToClose.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+    };
+
+    const startGeminiLiveSession = async (initPayload: any = {}) => {
+      if (isConnecting || liveSession || isClosed) return;
+      isConnecting = true;
+
+      try {
+        const systemInstruction = buildNiklausLiveSystemInstruction(initPayload);
+
+        const session = await liveAi.live.connect({
+          model: 'gemini-2.5-flash-native-audio-preview-12-2025',
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: 'Orus',
+                },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                prefixPaddingMs: 120,
+                silenceDurationMs: 550,
+              },
+              activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            },
+            systemInstruction,
+          },
+          callbacks: {
+            onopen: () => {
+              if (!isClosed) {
+                console.log('[Gemini Live WS] Connected to Gemini Live API session');
+              }
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (isClosed) return;
+              const content = message.serverContent;
+              if (!content) return;
+
+              if (content.interrupted) {
+                safeSendJson({ type: 'interrupted' });
+              }
+
+              if (content.interimInputTranscription?.text) {
+                safeSendJson({
+                  type: 'input_transcript_interim',
+                  text: content.interimInputTranscription.text,
+                });
+              }
+
+              if (content.inputTranscription?.text) {
+                safeSendJson({
+                  type: 'input_transcript',
+                  text: content.inputTranscription.text,
+                  finished: Boolean(content.inputTranscription.finished),
+                });
+              }
+
+              if (content.outputTranscription?.text) {
+                safeSendJson({
+                  type: 'output_transcript',
+                  text: content.outputTranscription.text,
+                  finished: Boolean(content.outputTranscription.finished),
+                });
+              }
+
+              for (const part of content.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  safeSendJson({
+                    type: 'audio',
+                    data: part.inlineData.data,
+                    mimeType: part.inlineData.mimeType || 'audio/pcm;rate=24000',
+                  });
+                }
+              }
+
+              if (content.turnComplete) {
+                safeSendJson({ type: 'turn_complete' });
+              }
+            },
+            onerror: (err: any) => {
+              if (isClosed) return;
+              console.error('[Gemini Live WS] Gemini session error:', err);
+              safeSendJson({
+                type: 'error',
+                message: err?.message || 'Gemini Live session encountered an error.',
+              });
+            },
+            onclose: (event: any) => {
+              liveSession = null;
+              if (isClosed) return;
+              console.log(
+                '[Gemini Live WS] Gemini session closed:',
+                event?.code || '',
+                event?.reason || ''
+              );
+              safeSendJson({
+                type: 'session_closed',
+                reason: event?.reason || 'Live voice session closed.',
+              });
+            },
+          },
+        });
+
+        if (isClosed) {
+          try {
+            session.close();
+          } catch {}
+          return;
+        }
+
+        liveSession = session;
+        safeSendJson({ type: 'ready' });
+
+        // Flush any buffered initial PCM chunks
+        while (pendingAudioChunks.length > 0 && liveSession && !isClosed) {
+          const chunk = pendingAudioChunks.shift();
+          if (chunk) {
+            try {
+              liveSession.sendRealtimeInput({
+                audio: {
+                  data: chunk,
+                  mimeType: 'audio/pcm;rate=16000',
+                },
+              });
+            } catch {
+              break;
+            }
+          }
+        }
+      } catch (err: any) {
+        if (isClosed) return;
+        console.error('[Gemini Live WS] Failed to establish Gemini Live session:', err);
+        safeSendJson({
+          type: 'error',
+          message: err?.message || 'Failed to connect to Gemini Live API.',
+        });
+        if (clientWs.readyState === WsWebSocket.OPEN) {
+          clientWs.close(1011, 'Gemini Live connection failed');
+        }
+      } finally {
+        isConnecting = false;
+      }
+    };
+
+    clientWs.on('message', (data, isBinary) => {
+      if (isClosed) return;
+
+      if (isBinary) {
+        const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+        if (buffer.length === 0) return;
+        const base64Pcm = buffer.toString('base64');
+
+        if (liveSession) {
+          try {
+            liveSession.sendRealtimeInput({
+              audio: {
+                data: base64Pcm,
+                mimeType: 'audio/pcm;rate=16000',
+              },
+            });
+          } catch (err) {
+            if (!isClosed) {
+              console.warn('[Gemini Live WS] Failed sending audio chunk:', err);
+            }
+          }
+        } else if (pendingAudioChunks.length < 50) {
+          pendingAudioChunks.push(base64Pcm);
+        }
+        return;
+      }
+
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'init') {
+          startGeminiLiveSession(msg);
+        } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          if (liveSession && !isClosed) {
+            liveSession.sendClientContent({
+              turns: [{ role: 'user', parts: [{ text: msg.text.trim() }] }],
+              turnComplete: true,
+            });
+          }
+        } else if (msg.type === 'stop') {
+          cleanupSession();
+          if (clientWs.readyState === WsWebSocket.OPEN || clientWs.readyState === WsWebSocket.CONNECTING) {
+            clientWs.close(1000, 'Client stopped session');
+          }
+        }
+      } catch (parseErr) {
+        console.warn('[Gemini Live WS] Invalid control message:', parseErr);
+      }
+    });
+
+    clientWs.on('close', () => {
+      console.log('[Gemini Live WS] Client disconnected from /api/live');
+      cleanupSession();
+    });
+
+    clientWs.on('error', (err) => {
+      if (!isClosed) {
+        console.warn('[Gemini Live WS] Client WebSocket error:', err);
+      }
+      cleanupSession();
+    });
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
   });
 }

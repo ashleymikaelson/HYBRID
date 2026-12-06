@@ -90,6 +90,22 @@ class VoiceLipSyncManager {
   }
 
   /**
+   * Connects an external real-time playback analyser (such as Gemini Live 24kHz PCM stream)
+   * so the animated portrait lip-syncs smoothly with live audio.
+   */
+  public setExternalPlaybackAnalyser(analyser: AnalyserNode | null, speaking: boolean): void {
+    if (analyser && speaking) {
+      this.activePlaybackAnalyser = analyser;
+      this.playbackDataArray = new Uint8Array(analyser.frequencyBinCount);
+      this.isSpeaking = true;
+    } else {
+      this.activePlaybackAnalyser = null;
+      this.playbackDataArray = null;
+      this.isSpeaking = false;
+    }
+  }
+
+  /**
    * Asynchronously retrieves available system voices, waiting for voiceschanged if needed.
    */
   public async getVoicesAsync(): Promise<SpeechSynthesisVoice[]> {
