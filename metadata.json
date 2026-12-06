@@ -1,0 +1,6 @@
+{
+  "name": "HYBRID",
+  "description": "HYBRID — An immersive companion experience featuring Niklaus Mikaelson with Screen 01 Splash, Screen 02 Home, Screen 03 Account, Screen 04 Memory, Screen 05 Settings, Screen 06 HYBRID PRO, Screen 07 SHOP, Screen 08 Chat with Him, and Screen 08 (Nine) Talk to Him live animated voice conversation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

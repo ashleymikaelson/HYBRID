@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>HYBRID</title>
+    <meta name="description" content="HYBRID — An immersive companion experience featuring Niklaus Mikaelson with Screen 01 Splash, Screen 02 Home, Screen 03 Account, Screen 04 Memory, Screen 05 Settings, Screen 06 HYBRID PRO, Screen 07 SHOP, Screen 08 Chat with Him, and Screen 08 (Nine) Talk to Him live animated voice conversation." />
+    <meta property="og:title" content="HYBRID" />
+    <meta property="og:description" content="HYBRID — An immersive companion experience featuring Niklaus Mikaelson with Screen 01 Splash, Screen 02 Home, Screen 03 Account, Screen 04 Memory, Screen 05 Settings, Screen 06 HYBRID PRO, Screen 07 SHOP, Screen 08 Chat with Him, and Screen 08 (Nine) Talk to Him live animated voice conversation." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;500;600;700&family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@300;400;500&display=swap" rel="stylesheet" />
+    <script>
+      (function() {
+        try {
+          var raw = localStorage.getItem('hybrid_settings');
+          if (raw) {
+            var s = JSON.parse(raw);
+            var map = { Small: '14px', Default: '16px', Large: '17.6px', 'Extra Large': '19.2px' };
+            if (s && s.fontSize && map[s.fontSize]) {
+              document.documentElement.style.fontSize = map[s.fontSize];
+              document.documentElement.setAttribute('data-font-size', s.fontSize);
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#0e0205] text-[#f2e6d0] antialiased overflow-hidden select-none">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
